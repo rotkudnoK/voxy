@@ -8,7 +8,9 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.textures.TextureFormat;
 import com.mojang.blaze3d.vertex.PoseStack;
 import me.cortex.voxy.client.core.model.ModelFactory;
+import me.cortex.voxy.common.util.LumiseneUtil;
 import me.cortex.voxy.common.util.UnsafeUtil;
+import net.fabricmc.fabric.api.client.render.fluid.v1.FluidRenderHandlerRegistry;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.ItemBlockRenderTypes;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
@@ -39,7 +41,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.lwjgl.opengl.ARBDirectStateAccess.glGetTextureImage;
 import static org.lwjgl.opengl.GL11.*;
-import static org.lwjgl.opengl.GL11.GL_UNPACK_ALIGNMENT;
 import static org.lwjgl.opengl.GL11C.GL_RGBA;
 import static org.lwjgl.opengl.GL12.GL_PACK_IMAGE_HEIGHT;
 import static org.lwjgl.opengl.GL15C.glBindBuffer;
@@ -125,7 +126,8 @@ public class SoftwareModelTextureBakery {
             metadata |= 4;//Has tint
             this.vc.setDefaultMeta(metadata);//Set the meta while baking
         }
-        Minecraft.getInstance().getBlockRenderer().renderLiquid(BlockPos.ZERO, new BlockAndTintGetter() {
+
+        BlockAndTintGetter getter = new BlockAndTintGetter() {
             @Override
             public float getShade(Direction direction, boolean shaded) {
                 return 0;
@@ -154,7 +156,7 @@ public class SoftwareModelTextureBakery {
 
             @Override
             public BlockState getBlockState(BlockPos pos) {
-                if (shouldReturnAirForFluid(pos, face)) {
+                if (shouldReturnAirForFluid(pos, face) || shouldReturnAirAboveLumisene(state, pos)) {
                     return Blocks.AIR.defaultBlockState();
                 }
 
@@ -172,7 +174,7 @@ public class SoftwareModelTextureBakery {
 
             @Override
             public FluidState getFluidState(BlockPos pos) {
-                if (shouldReturnAirForFluid(pos, face)) {
+                if (shouldReturnAirForFluid(pos, face) || shouldReturnAirAboveLumisene(state, pos)) {
                     return Blocks.AIR.defaultBlockState().getFluidState();
                 }
 
@@ -188,7 +190,14 @@ public class SoftwareModelTextureBakery {
             public int getMinY() {
                 return 0;
             }
-        }, this.vc, state, state.getFluidState());
+        };
+        FluidState fluidState = state.getFluidState();
+        var handler = FluidRenderHandlerRegistry.INSTANCE.get(fluidState.getType());
+        if (handler != null) {
+            handler.renderFluid(BlockPos.ZERO, getter, vc, state, fluidState);
+        } else {
+            Minecraft.getInstance().getBlockRenderer().renderLiquid(BlockPos.ZERO, getter, vc, state, fluidState);
+        }
         this.vc.setDefaultMeta(0);//Reset default meta
     }
 
@@ -196,6 +205,10 @@ public class SoftwareModelTextureBakery {
         var fv = Direction.from3DDataValue(face).getUnitVec3i();
         int dot = fv.getX()*pos.getX() + fv.getY()*pos.getY() + fv.getZ()*pos.getZ();
         return dot >= 1;
+    }
+
+    private static boolean shouldReturnAirAboveLumisene(BlockState state, BlockPos pos) {
+        return pos.getY() > 0 && LumiseneUtil.isLumisene(state);
     }
 
     public void free() {
@@ -210,11 +223,10 @@ public class SoftwareModelTextureBakery {
         MemoryUtil.memSet(outputBuffer,0,16*16*8*6);
 
 
-        boolean isBlock = true;
+        boolean isBlock = !ModelFactory.isFluidBlockState(state);
         ChunkSectionLayer layer;
-        if (state.getBlock() instanceof LiquidBlock) {
+        if (!isBlock) {
             layer = ItemBlockRenderTypes.getRenderLayer(state.getFluidState());
-            isBlock = false;
         } else {
             if (state.getBlock() instanceof LeavesBlock) {
                 layer = ChunkSectionLayer.SOLID;
@@ -253,8 +265,6 @@ public class SoftwareModelTextureBakery {
                 }
             }
         } else {//Is fluid, slow path :(
-
-            if (!(state.getBlock() instanceof LiquidBlock)) throw new IllegalStateException();
             for (int i = 0; i < VIEWS.length; i++) {
                 this.vc.reset();
                 this.bakeFluidState(state, layer, i);
